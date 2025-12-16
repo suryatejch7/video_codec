@@ -1,7 +1,6 @@
-import { useState, useEffect } from "react";
+import { useState, useEffect, useRef } from "react";
 import "@/App.css";
 import axios from "axios";
-import { useDropzone } from "react-dropzone";
 import { Upload, Clock, CheckCircle, XCircle, Loader2, Download, RotateCcw, Film } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Progress } from "@/components/ui/progress";
@@ -20,6 +19,7 @@ const VARIANTS = [
 ];
 
 const StatusBadge = ({ status, progress }) => {
+  const statusLower = status?.toLowerCase() || 'queued';
   const configs = {
     queued: {
       icon: Clock,
@@ -43,15 +43,15 @@ const StatusBadge = ({ status, progress }) => {
     }
   };
 
-  const config = configs[status] || configs.queued;
+  const config = configs[statusLower] || configs.queued;
   const Icon = config.icon;
 
   return (
     <span 
-      data-testid={`status-badge-${status}`}
+      data-testid={`status-badge-${statusLower}`}
       className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-semibold border ${config.className}`}
     >
-      <Icon className={`w-3 h-3 ${status === 'processing' ? 'animate-spin' : ''}`} />
+      <Icon className={`w-3 h-3 ${statusLower === 'processing' ? 'animate-spin' : ''}`} />
       {config.text}
     </span>
   );
@@ -78,6 +78,7 @@ function App() {
   const [videos, setVideos] = useState([]);
   const [selectedVariants, setSelectedVariants] = useState(["V1-P2", "V2-P2"]);
   const [uploading, setUploading] = useState(false);
+  const fileInputRef = useRef(null);
 
   const fetchVideos = async () => {
     try {
@@ -94,15 +95,20 @@ function App() {
     return () => clearInterval(interval);
   }, []);
 
-  const onDrop = async (acceptedFiles) => {
+  const handleFileChange = async (event) => {
+    const acceptedFiles = Array.from(event.target.files);
     if (acceptedFiles.length === 0) return;
     
-    const file = acceptedFiles[0];
-    
-    if (file.size > 200 * 1024 * 1024) {
-      toast.error("File too large. Max 200MB allowed.");
-      return;
-    }
+  
+    const validFiles = acceptedFiles.filter(file => {
+      if (file.size > 200 * 1024 * 1024) {
+        toast.error(`${file.name} is too large. Max 200MB allowed.`);
+        return false;
+      }
+      return true;
+    });
+
+    if (validFiles.length === 0) return;
 
     if (selectedVariants.length === 0) {
       toast.error("Please select at least one output variant.");
@@ -110,42 +116,56 @@ function App() {
     }
 
     setUploading(true);
+    toast.info(`Uploading ${validFiles.length} video(s)...`);
     
-    try {
-      const formData = new FormData();
-      formData.append("file", file);
-      
-      const variantConfigs = selectedVariants.map(id => {
-        const v = VARIANTS.find(v => v.id === id);
-        return { variant: v.variant, profile: v.profile };
-      });
-      formData.append("variants", JSON.stringify(variantConfigs));
-      
-      await axios.post(`${API}/videos/upload`, formData, {
-        headers: { "Content-Type": "multipart/form-data" }
-      });
-      
-      toast.success(`Video uploaded! ${selectedVariants.length} tasks created.`);
+    const variantConfigs = selectedVariants.map(id => {
+      const v = VARIANTS.find(v => v.id === id);
+      return { variant: v.variant, profile: v.profile };
+    });
+
+    let successCount = 0;
+    let failCount = 0;
+
+    for (const file of validFiles) {
+      try {
+        const formData = new FormData();
+        formData.append("file", file);
+        formData.append("variants", JSON.stringify(variantConfigs));
+        
+        await axios.post(`${API}/videos/upload`, formData, {
+          headers: { "Content-Type": "multipart/form-data" }
+        });
+        
+        successCount++;
+      } catch (error) {
+        console.error(`Upload error for ${file.name}:`, error);
+        failCount++;
+        toast.error(`Failed to upload ${file.name}`);
+      }
+    }
+
+    if (successCount > 0) {
+      toast.success(`${successCount} video(s) uploaded! ${successCount * selectedVariants.length} tasks created.`);
       fetchVideos();
-    } catch (error) {
-      console.error("Upload error:", error);
-      toast.error(error.response?.data?.detail || "Upload failed");
-    } finally {
-      setUploading(false);
+    }
+    
+    if (failCount > 0) {
+      toast.error(`${failCount} video(s) failed to upload.`);
+    }
+
+    setUploading(false);
+    
+    // Reset file input
+    if (fileInputRef.current) {
+      fileInputRef.current.value = '';
     }
   };
 
-  const { getRootProps, getInputProps, isDragActive } = useDropzone({
-    onDrop,
-    accept: {
-      'video/mp4': ['.mp4'],
-      'video/quicktime': ['.mov'],
-      'video/webm': ['.webm']
-    },
-    maxSize: 200 * 1024 * 1024,
-    multiple: false,
-    disabled: uploading
-  });
+  const handleUploadClick = () => {
+    if (fileInputRef.current) {
+      fileInputRef.current.click();
+    }
+  };
 
   const toggleVariant = (variantId) => {
     setSelectedVariants(prev => 
@@ -157,7 +177,7 @@ function App() {
 
   const downloadTask = async (taskId, videoName, variant, profile) => {
     try {
-      const response = await axios.get(`${API}/tasks/${taskId}/download`, {
+      const response = await axios.get(`${API}/tasks/download/${taskId}`, {
         responseType: 'blob'
       });
       
@@ -184,7 +204,27 @@ function App() {
       fetchVideos();
     } catch (error) {
       console.error("Retry error:", error);
-      toast.error(error.response?.data?.detail || "Retry failed");
+      toast.error(error.response?.data?.error || "Retry failed");
+    }
+  };
+
+  const downloadAllTasks = async (video, tasks) => {
+    const completedTasks = tasks.filter(t => t.status === 'COMPLETED');
+    
+    if (completedTasks.length === 0) {
+      toast.error("No completed tasks to download");
+      return;
+    }
+
+    toast.info(`Downloading ${completedTasks.length} file(s)...`);
+    
+    for (const task of completedTasks) {
+      try {
+        await downloadTask(task.id, video.originalName, task.variant, task.profile);
+        await new Promise(resolve => setTimeout(resolve, 500)); // Small delay between downloads
+      } catch (error) {
+        console.error(`Failed to download task ${task.id}:`, error);
+      }
     }
   };
 
@@ -194,7 +234,7 @@ function App() {
         <div className="max-w-7xl mx-auto px-6 md:px-8 lg:px-12 py-4 flex items-center justify-between">
           <div className="flex items-center gap-3">
             <Film className="w-7 h-7 text-blue-600" />
-            <h1 className="text-2xl font-semibold text-slate-900">VideoForge</h1>
+            <h1 className="text-2xl font-semibold text-slate-900">AlgoHire</h1>
           </div>
         </div>
       </header>
@@ -203,24 +243,32 @@ function App() {
         <div className="grid grid-cols-1 lg:grid-cols-3 gap-6 mb-8">
           <div className="lg:col-span-2">
             <div
-              {...getRootProps()}
               data-testid="upload-dropzone"
-              className={`border-2 border-dashed rounded-xl p-12 text-center transition-all cursor-pointer group bg-white ${
-                isDragActive 
-                  ? 'border-blue-500 bg-blue-50' 
-                  : 'border-slate-300 hover:border-blue-500 hover:bg-blue-50/50'
-              } ${uploading ? 'opacity-50 cursor-not-allowed' : ''}`}
+              className="border-2 border-dashed rounded-xl p-12 text-center transition-all bg-white border-slate-300"
             >
-              <input {...getInputProps()} />
-              <Upload className="w-12 h-12 mx-auto mb-4 text-slate-400 group-hover:text-blue-600 transition-colors" />
+              <input
+                ref={fileInputRef}
+                type="file"
+                accept="video/mp4,video/quicktime,video/webm,.mp4,.mov,.webm"
+                multiple
+                onChange={handleFileChange}
+                style={{ display: 'none' }}
+              />
+              <Upload className="w-12 h-12 mx-auto mb-4 text-slate-400" />
               {uploading ? (
                 <p className="text-lg text-slate-700 font-medium">Uploading...</p>
-              ) : isDragActive ? (
-                <p className="text-lg text-blue-600 font-medium">Drop video here...</p>
               ) : (
                 <>
-                  <p className="text-lg text-slate-700 font-medium mb-2">Drag & drop video here, or click to browse</p>
-                  <p className="text-sm text-slate-500">MP4, MOV, or WebM • Max 200MB</p>
+                  <p className="text-lg text-slate-700 font-medium mb-2">Upload videos</p>
+                  <p className="text-sm text-slate-500 mb-4">MP4, MOV, or WebM • Max 200MB each • Multiple files supported</p>
+                  <Button
+                    onClick={handleUploadClick}
+                    disabled={uploading}
+                    className="bg-blue-600 hover:bg-blue-700 text-white"
+                  >
+                    <Upload className="w-4 h-4 mr-2" />
+                    Select Files
+                  </Button>
                 </>
               )}
             </div>
@@ -262,81 +310,96 @@ function App() {
             </div>
           ) : (
             <div className="space-y-4">
-              {videos.map(({ video, tasks }) => (
-                <div
-                  key={video.id}
-                  data-testid={`video-card-${video.id}`}
-                  className="bg-white rounded-xl border border-slate-200 p-6 shadow-sm hover:shadow-md transition-shadow"
-                >
-                  <div className="flex items-start justify-between mb-4">
-                    <div>
-                      <h3 className="text-lg font-semibold text-slate-900 mb-1">{video.originalName}</h3>
-                      <p className="text-sm text-slate-500">
-                        Uploaded {formatTimeAgo(video.uploadedAt)} • {formatFileSize(video.size)}
-                      </p>
-                    </div>
-                  </div>
-
-                  <div className="border-t border-slate-100 pt-4 mt-4">
-                    <p className="text-xs font-semibold text-slate-600 uppercase tracking-wide mb-3">Tasks</p>
-                    <div className="space-y-3">
-                      {tasks.map(task => (
-                        <div
-                          key={task.id}
-                          data-testid={`task-item-${task.id}`}
-                          className="flex items-center justify-between p-4 rounded-lg bg-slate-50 border border-slate-200"
+              {videos.map(({ video, tasks }) => {
+                const allCompleted = tasks.length > 0 && tasks.every(t => t.status === 'COMPLETED');
+                const hasCompletedTasks = tasks.some(t => t.status === 'COMPLETED');
+                
+                return (
+                  <div
+                    key={video.id}
+                    data-testid={`video-card-${video.id}`}
+                    className="bg-white rounded-xl border border-slate-200 p-6 shadow-sm hover:shadow-md transition-shadow"
+                  >
+                    <div className="flex items-start justify-between mb-4">
+                      <div className="flex-1">
+                        <h3 className="text-lg font-semibold text-slate-900 mb-1">{video.originalName}</h3>
+                        <p className="text-sm text-slate-500">
+                          Uploaded {formatTimeAgo(video.uploadedAt)} • {formatFileSize(video.size)}
+                        </p>
+                      </div>
+                      {hasCompletedTasks && (
+                        <Button
+                          size="sm"
+                          onClick={() => downloadAllTasks(video, tasks)}
+                          className="bg-green-600 hover:bg-green-700 text-white shadow-sm"
                         >
-                          <div className="flex-1">
-                            <div className="flex items-center gap-3 mb-2">
-                              <span className="font-mono text-sm font-medium text-slate-700">
-                                {task.variant}-{task.profile}
-                              </span>
-                              <StatusBadge status={task.status} progress={task.progress} />
-                            </div>
-                            
-                            {task.status === 'processing' && (
-                              <Progress value={task.progress} className="h-1.5" data-testid={`task-progress-${task.id}`} />
-                            )}
-                            
-                            {task.errorMessage && (
-                              <p className="text-xs text-red-600 mt-2" data-testid={`task-error-${task.id}`}>
-                                Error: {task.errorMessage}
-                              </p>
-                            )}
-                          </div>
+                          <Download className="w-4 h-4 mr-1.5" />
+                          Download All {allCompleted ? `(${tasks.length})` : ''}
+                        </Button>
+                      )}
+                    </div>
 
-                          <div className="flex items-center gap-2 ml-4">
-                            {task.status === 'completed' && (
-                              <Button
-                                size="sm"
-                                onClick={() => downloadTask(task.id, video.originalName, task.variant, task.profile)}
-                                data-testid={`download-button-${task.id}`}
-                                className="bg-blue-600 hover:bg-blue-700 text-white shadow-sm"
-                              >
-                                <Download className="w-4 h-4 mr-1.5" />
-                                Download
-                              </Button>
-                            )}
-                            
-                            {task.status === 'failed' && (
-                              <Button
-                                size="sm"
-                                variant="secondary"
-                                onClick={() => retryTask(task.id)}
-                                data-testid={`retry-button-${task.id}`}
-                                className="bg-white border-slate-300 text-slate-700 hover:bg-slate-50 shadow-sm"
-                              >
-                                <RotateCcw className="w-4 h-4 mr-1.5" />
-                                Retry
-                              </Button>
-                            )}
+                    <div className="border-t border-slate-100 pt-4 mt-4">
+                      <p className="text-xs font-semibold text-slate-600 uppercase tracking-wide mb-3">Tasks</p>
+                      <div className="space-y-3">
+                        {tasks.map(task => (
+                          <div
+                            key={task.id}
+                            data-testid={`task-item-${task.id}`}
+                            className="flex items-center justify-between p-4 rounded-lg bg-slate-50 border border-slate-200"
+                          >
+                            <div className="flex-1">
+                              <div className="flex items-center gap-3 mb-2">
+                                <span className="font-mono text-sm font-medium text-slate-700">
+                                  {task.variant}-{task.profile}
+                                </span>
+                                <StatusBadge status={task.status} progress={task.progress} />
+                              </div>
+                              
+                              {task.status.toLowerCase() === 'processing' && (
+                                <Progress value={task.progress} className="h-1.5" data-testid={`task-progress-${task.id}`} />
+                              )}
+                              
+                              {task.errorMessage && (
+                                <p className="text-xs text-red-600 mt-2" data-testid={`task-error-${task.id}`}>
+                                  Error: {task.errorMessage}
+                                </p>
+                              )}
+                            </div>
+
+                            <div className="flex items-center gap-2 ml-4">
+                              {task.status.toLowerCase() === 'completed' && (
+                                <Button
+                                  size="sm"
+                                  onClick={() => downloadTask(task.id, video.originalName, task.variant, task.profile)}
+                                  data-testid={`download-button-${task.id}`}
+                                  className="bg-blue-600 hover:bg-blue-700 text-white shadow-sm"
+                                >
+                                  <Download className="w-4 h-4 mr-1.5" />
+                                  Download
+                                </Button>
+                              )}
+                              
+                              {task.status.toLowerCase() === 'failed' && (
+                                <Button
+                                  size="sm"
+                                  variant="secondary"
+                                  onClick={() => retryTask(task.id)}
+                                  data-testid={`retry-button-${task.id}`}
+                                  className="bg-white border-slate-300 text-slate-700 hover:bg-slate-50 shadow-sm"
+                                >
+                                  <RotateCcw className="w-4 h-4 mr-1.5" />
+                                  Retry
+                                </Button>
+                              )}
+                            </div>
                           </div>
-                        </div>
-                      ))}
+                        ))}
+                      </div>
                     </div>
                   </div>
-                </div>
-              ))}
+                );
+              })}
             </div>
           )}
         </div>
